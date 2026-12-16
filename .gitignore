@@ -1,0 +1,288 @@
+from pathlib import Path
+import os, json, textwrap, zipfile
+base=Path("/mnt/data/face_id_ai_studio")
+(base/"public").mkdir(parents=True, exist_ok=True)
+(base/"src").mkdir(parents=True, exist_ok=True)
+from pathlib import Path
+p=Path("/mnt/data/face_id_ai_studio")
+files={
+"package.json": r'''{
+  "name":"face-id-ai-studio","version":"1.0.0","private":true,"type":"module",
+  "scripts":{"start":"node server.js","dev":"node --watch server.js"},
+  "dependencies":{"better-sqlite3":"^12.4.1","dotenv":"^16.4.7","express":"^5.1.0","multer":"^2.0.2","openai":"^6.15.0"}
+}''',
+".env.example": r'''OPENAI_API_KEY=put_your_secret_key_here
+PORT=3000
+# Spending controls are local estimates; set them conservatively.
+DAILY_IMAGE_LIMIT=5
+DAILY_BUDGET_USD=3
+WALLET_BUDGET_USD=20
+# Set to gpt-image-2.5-sunburst for highest edit precision or gpt-image-2.5-flare for speed.
+IMAGE_MODEL=gpt-image-2.5-sunburst
+''',
+".gitignore": "node_modules/\n.env\nstorage/\n*.db\n",
+"server.js": r'''import express from "express";
+import multer from "multer";
+import OpenAI from "openai";
+import Database from "better-sqlite3";
+import dotenv from "dotenv";
+import fs from "node:fs";
+import path from "node:path";
+import crypto from "node:crypto";
+import { fileURLToPath } from "node:url";
+
+dotenv.config();
+const __dirname=path.dirname(fileURLToPath(import.meta.url));
+const app=express();
+const PORT=Number(process.env.PORT||3000);
+const STORE=path.join(__dirname,"storage");
+const PROFILE=path.join(STORE,"profile");
+const GALLERY=path.join(STORE,"gallery");
+for(const d of [STORE,PROFILE,GALLERY]) fs.mkdirSync(d,{recursive:true});
+const db=new Database(path.join(STORE,"studio.db"));
+db.pragma("journal_mode = WAL");
+db.exec(`
+CREATE TABLE IF NOT EXISTS generations(
+ id TEXT PRIMARY KEY, created_at TEXT NOT NULL, prompt TEXT NOT NULL,
+ file TEXT NOT NULL, model TEXT NOT NULL, estimated_cost REAL NOT NULL,
+ pose TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS settings(key TEXT PRIMARY KEY,value TEXT NOT NULL);
+`);
+const setting=(k,def)=>db.prepare("SELECT value FROM settings WHERE key=?").get(k)?.value??def;
+const setSetting=(k,v)=>db.prepare("INSERT INTO settings(key,value) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value").run(k,String(v));
+const upload=multer({storage:multer.diskStorage({destination:(req,file,cb)=>cb(null,PROFILE),filename:(req,file,cb)=>cb(null,"face-reference"+path.extname(file.originalname).toLowerCase())}),limits:{fileSize:15*1024*1024},fileFilter:(req,file,cb)=>cb(null,/image\/(png|jpeg|webp)/.test(file.mimetype))});
+app.use(express.json({limit:"2mb"}));
+app.use(express.static(path.join(__dirname,"public")));
+const model=()=>process.env.IMAGE_MODEL||"gpt-image-2.5-sunburst";
+const dayKey=()=>new Date().toISOString().slice(0,10);
+const dailyRows=()=>db.prepare("SELECT * FROM generations WHERE substr(created_at,1,10)=?").all(dayKey());
+const estimatedCost=()=>0.20; // conservative placeholder estimate; replace with model/quality-specific current pricing.
+function status(){
+ const rows=dailyRows(), all=db.prepare("SELECT COALESCE(SUM(estimated_cost),0) total FROM generations").get().total;
+ const dailyCost=rows.reduce((s,r)=>s+r.estimated_cost,0);
+ const profile=fs.existsSync(path.join(PROFILE,"face-reference.png"))||fs.readdirSync(PROFILE).some(x=>x.startsWith("face-reference."));
+ return {profileReady:profile,todayCount:rows.length,todayLimit:Number(process.env.DAILY_IMAGE_LIMIT||5),
+ todaySpend:Number(dailyCost.toFixed(3)),dailyBudget:Number(process.env.DAILY_BUDGET_USD||3),
+ walletSpend:Number(all.toFixed(3)),walletBudget:Number(process.env.WALLET_BUDGET_USD||20),
+ remainingToday:Math.max(0,Number(process.env.DAILY_IMAGE_LIMIT||5)-rows.length),
+ model:model()};
+}
+app.get("/api/status",(req,res)=>res.json(status()));
+app.post("/api/profile",upload.single("face"),(req,res)=>{
+ if(!req.file)return res.status(400).json({error:"ارفع صورة PNG أو JPG أو WEBP لا تتجاوز 15MB."});
+ // Normalize filename so the server can find the reference consistently.
+ const ext=path.extname(req.file.filename);
+ const target=path.join(PROFILE,"face-reference"+ext);
+ for(const f of fs.readdirSync(PROFILE)) if(f.startsWith("face-reference.")) fs.unlinkSync(path.join(PROFILE,f));
+ fs.renameSync(req.file.path,target);
+ setSetting("profile_updated_at",new Date().toISOString());
+ res.json({ok:true,message:"تم حفظ صورة بصمة الوجه محلياً على هذا الخادم.",status:status()});
+});
+const poses=[
+ "Use a completely new dynamic pose: standing three-quarter turn, one hand raised naturally, confident direct gaze.",
+ "Use a distinctly different cinematic pose: seated sideways then turning toward camera, hands naturally composed.",
+ "Use a bold action pose: stepping forward with a controlled gesture toward the camera, strong perspective.",
+ "Use a calm professional pose: leaning slightly forward, one hand demonstrating the scene, attentive expression.",
+ "Use a wide environmental pose: full body in motion, interacting naturally with the environment."
+];
+app.post("/api/generate",async(req,res)=>{
+ try{
+  if(!process.env.OPENAI_API_KEY)return res.status(503).json({error:"أضف OPENAI_API_KEY في ملف .env أولاً."});
+  const s=status();
+  if(!s.profileReady)return res.status(400).json({error:"احفظ صورة بصمة الوجه أولاً."});
+  if(s.todayCount>=s.todayLimit)return res.status(429).json({error:"وصلت إلى الحد اليومي للصور."});
+  if(s.todaySpend+estimatedCost()>s.dailyBudget)return res.status(429).json({error:"تم بلوغ ميزانية اليوم المحددة."});
+  if(s.walletSpend+estimatedCost()>s.walletBudget)return res.status(429).json({error:"الرصيد/الميزانية الإجمالية المحددة غير كافية."});
+  const userPrompt=String(req.body.prompt||"").trim();
+  if(!userPrompt)return res.status(400).json({error:"اكتب وصف المشهد المطلوب."});
+  if(userPrompt.length>4000)return res.status(400).json({error:"الوصف طويل جداً (الحد 4000 حرف)."});
+  const prior=db.prepare("SELECT pose FROM generations ORDER BY created_at DESC LIMIT 1").get()?.pose||"";
+  const pose=poses.find(x=>x!==prior)||poses[0];
+  const fullPrompt=`Create a highly professional, photorealistic cinematic image based on this scene: ${userPrompt}.
+Use the supplied face reference as the identity anchor. Preserve the person's recognizable facial identity, facial proportions, skin tone, hairline, beard pattern, and glasses where present. Do not beautify into a different person. Create a fresh, natural body pose and camera composition. ${pose}
+Make the scene visually striking, anatomically plausible, premium editorial quality, realistic hands, coherent lighting, rich detail. No text, no captions, no logos, no watermark.`;
+  const ref=fs.readdirSync(PROFILE).find(x=>x.startsWith("face-reference."));
+  const client=new OpenAI({apiKey:process.env.OPENAI_API_KEY});
+  const result=await client.images.edit({
+    model:model(),image:fs.createReadStream(path.join(PROFILE,ref)),
+    prompt:fullPrompt,size:"1024x1536",quality:"high",n:1,output_format:"png"
+  });
+  const b64=result.data?.[0]?.b64_json;
+  if(!b64)throw new Error("لم تُرجع خدمة الصور ملفاً صالحاً.");
+  const id=crypto.randomUUID(), filename=id+".png";
+  fs.writeFileSync(path.join(GALLERY,filename),Buffer.from(b64,"base64"));
+  const cost=estimatedCost();
+  db.prepare("INSERT INTO generations(id,created_at,prompt,file,model,estimated_cost,pose) VALUES(?,?,?,?,?,?,?)")
+    .run(id,new Date().toISOString(),userPrompt,filename,model(),cost,pose);
+  res.json({ok:true,image:`/gallery/${filename}`,id,status:status()});
+ }catch(e){
+  console.error(e);
+  res.status(500).json({error:e?.message||"حدث خطأ أثناء إنشاء الصورة."});
+ }
+});
+app.get("/api/gallery",(req,res)=>{
+ const rows=db.prepare("SELECT id,created_at,prompt,file,model FROM generations ORDER BY created_at DESC LIMIT 100").all();
+ res.json(rows.map(r=>({...r,image:`/gallery/${r.file}`})));
+});
+app.use("/gallery",express.static(GALLERY,{fallthrough:false,immutable:true,maxAge:"1y"}));
+app.listen(PORT,()=>console.log(`Face ID AI Studio running at http://localhost:${PORT}`));
+''',
+"public/index.html": r'''<!doctype html>
+<html lang="ar" dir="rtl"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta name="theme-color" content="#080b14"><title>Face ID — AI Creative Studio</title><link rel="stylesheet" href="/style.css"></head>
+<body><main class="shell">
+<header><div class="brand"><div class="logo">✦</div><div><h1>FACE ID <span>AI STUDIO</span></h1><p>استوديو إنشاء الصور ببصمة الوجه</p></div></div><div class="live"><i></i> محرك إنشاء حقيقي</div></header>
+<section class="hero"><div><p class="eyebrow">YOUR IDENTITY · YOUR IMAGINATION</p><h2>حوّل خيالك إلى<br><em>صورة استثنائية</em></h2><p class="muted">احفظ صورة مرجعية لوجهك، اكتب المشهد، واترك الذكاء الاصطناعي يصنع لك لقطة جديدة.</p></div><div class="orb">✧</div></section>
+<section class="stats" id="stats"><article><small>صور اليوم</small><strong id="today">—</strong><span id="dailyLimit">—</span></article><article><small>إنفاق اليوم التقديري</small><strong id="spent">$—</strong><span id="dailyBudget">—</span></article><article><small>الميزانية المستخدمة</small><strong id="wallet">$—</strong><span id="walletBudget">—</span></article><article><small>بصمة الوجه</small><strong id="profile">—</strong><span id="model">—</span></article></section>
+<section class="workspace">
+<div class="panel"><div class="panel-title"><span class="number">01</span><div><h3>بصمة الوجه</h3><p>صورة مرجعية تحفظ محلياً على الخادم</p></div></div>
+<label class="upload" for="face"><div class="upload-icon">＋</div><b>اختر صورة الوجه</b><small>PNG / JPG / WEBP · حتى 15MB</small><input id="face" type="file" accept="image/png,image/jpeg,image/webp"></label><div class="file-name" id="fileName">لم يتم اختيار صورة</div><button class="secondary" id="saveFace">حفظ بصمة الوجه</button><p class="hint">استخدم صورة واضحة بإضاءة جيدة ووجه ظاهر. تجنب الصور الجماعية.</p></div>
+<div class="panel prompt-panel"><div class="panel-title"><span class="number">02</span><div><h3>صف المشهد</h3><p>اكتب فكرتك بلغتك الطبيعية</p></div></div><textarea id="prompt" placeholder="مثال: أنا الطبيب في جلسة علاج استرخائي باستخدام نقاط الطاقة، داخل عيادة فاخرة بإضاءة هادئة، أشرح للمريض مواضع الضغط بتركيز واحترافية..."></textarea><div class="prompt-foot"><span>سيتم اقتراح حركة مختلفة عن الصورة السابقة</span><span id="chars">0 / 4000</span></div><button class="primary" id="generate">✦ أنشئ الصورة الآن</button><div class="progress" id="progress"><div></div><span>يتم إنشاء صورتك عبر OpenAI…</span></div></div>
+</section>
+<section class="result panel" id="result"><div class="panel-title"><span class="number">03</span><div><h3>الصورة الناتجة</h3><p>معاينة وتنزيل بجودة عالية</p></div></div><div class="empty" id="empty">ستظهر صورتك هنا بعد اكتمال الإنشاء</div><img id="resultImage" alt="الصورة الناتجة"><a id="download" class="secondary download" download="face-id-creation.png">↓ تنزيل الصورة</a><p class="error" id="error"></p></section>
+<section class="gallery-section"><div class="section-head"><div><p class="eyebrow">YOUR CREATIONS</p><h3>معرض أعمالك</h3></div><button class="ghost" id="refresh">تحديث المعرض ↻</button></div><div class="gallery" id="gallery"><p class="muted">لا توجد صور بعد.</p></div></section>
+<footer>FACE ID AI STUDIO <span>•</span> صورك المرجعية ومخرجاتك محفوظة في مجلد storage على الخادم.</footer>
+</main><script src="/app.js"></script></body></html>''',
+"public/style.css": r'''@import url('https://fonts.googleapis.com/css2?family=Cairo:wght@400;500;600;700;800;900&display=swap');
+:root{color-scheme:dark;--bg:#080b14;--panel:#111827;--line:#263247;--muted:#9aa8bc;--gold:#e8bd72;--cyan:#63d9df}*{box-sizing:border-box}body{margin:0;background:radial-gradient(ellipse at 80% 0%,#18233c 0,transparent 36%),var(--bg);color:#f6f7fb;font-family:Cairo,Arial,sans-serif}.shell{max-width:1120px;margin:auto;padding:28px 22px 40px}header,.brand,.live,.panel-title,.section-head{display:flex;align-items:center}header,.section-head{justify-content:space-between}.brand{gap:13px}.logo{width:46px;height:46px;border-radius:14px;background:linear-gradient(135deg,#e8bd72,#8e642f);display:grid;place-items:center;color:#111;font-size:28px}.brand h1{font-size:18px;margin:0;letter-spacing:1px}.brand h1 span{color:var(--gold)}.brand p,.panel-title p{margin:2px 0 0;color:var(--muted);font-size:12px}.live{gap:8px;border:1px solid var(--line);border-radius:30px;padding:8px 13px;color:#c6d5e5;font-size:12px}.live i{width:7px;height:7px;background:#4ade80;border-radius:50%;box-shadow:0 0 12px #4ade80}.hero{display:flex;align-items:center;justify-content:space-between;padding:60px 10px 42px;min-height:255px}.eyebrow{color:var(--gold);font-size:10px;letter-spacing:2px;font-weight:800}.hero h2{font-size:clamp(34px,6vw,58px);line-height:1.25;margin:8px 0 12px}.hero h2 em{font-style:normal;color:var(--gold)}.muted{color:var(--muted)}.orb{width:150px;height:150px;border:1px solid #715b38;border-radius:50%;display:grid;place-items:center;color:var(--gold);font-size:80px;box-shadow:0 0 65px #b48a3a22,inset 0 0 35px #b48a3a1c}.stats{display:grid;grid-template-columns:repeat(4,1fr);gap:12px;margin-bottom:20px}.stats article,.panel{background:linear-gradient(145deg,#151e2e,#0f1624);border:1px solid var(--line);border-radius:18px}.stats article{padding:16px}.stats small,.stats span{display:block;color:var(--muted);font-size:11px}.stats strong{display:block;font-size:24px;margin:4px 0;color:var(--gold)}.workspace{display:grid;grid-template-columns:.85fr 1.35fr;gap:16px}.panel{padding:22px}.panel-title{gap:12px;margin-bottom:20px}.number{color:var(--gold);font-size:12px;border:1px solid #80673e;border-radius:9px;padding:6px 9px}.panel-title h3,.section-head h3{margin:0;font-size:17px}.upload{height:160px;border:1px dashed #56647b;border-radius:14px;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:5px;cursor:pointer;background:#0b1220}.upload-icon{font-size:30px;color:var(--gold)}.upload small,.hint{font-size:11px;color:var(--muted)}input[type=file]{display:none}.file-name{font-size:11px;color:var(--muted);margin:9px 0 12px;overflow-wrap:anywhere}button,.secondary{border:0;border-radius:11px;padding:12px 16px;font-family:inherit;font-weight:800;cursor:pointer;text-align:center;text-decoration:none;display:inline-block}.secondary{background:#263349;color:#e8edf5;width:100%}.primary{width:100%;background:linear-gradient(100deg,#e8bd72,#b98742);color:#15100a;font-size:15px;margin-top:14px}.primary:disabled,button:disabled{opacity:.45;cursor:not-allowed}.hint{line-height:1.8}.prompt-panel textarea{width:100%;height:175px;resize:vertical;background:#0b1220;border:1px solid #2b3b54;border-radius:13px;padding:15px;color:#fff;font:14px/2 Cairo;outline:none}.prompt-panel textarea:focus{border-color:var(--gold)}.prompt-foot{display:flex;justify-content:space-between;color:var(--muted);font-size:10px;margin-top:8px}.progress{display:none;margin-top:16px;color:var(--cyan);font-size:12px}.progress.show{display:block}.progress div{height:4px;border-radius:5px;background:linear-gradient(90deg,#e8bd72,#63d9df);animation:loading 2s infinite alternate;margin-bottom:8px}@keyframes loading{from{width:15%}to{width:100%}}.result{margin-top:16px}.empty{min-height:140px;display:grid;place-items:center;color:var(--muted);background:#0b1220;border-radius:13px;font-size:13px}#resultImage{display:none;width:100%;max-height:850px;object-fit:contain;border-radius:13px;background:#080b14}#resultImage.visible{display:block}.download{display:none;margin-top:12px}.download.visible{display:block}.error{color:#ff8b8b;font-size:12px}.gallery-section{padding:38px 0}.section-head{margin-bottom:17px}.ghost{background:transparent;color:var(--gold);border:1px solid var(--line)}.gallery{display:grid;grid-template-columns:repeat(4,1fr);gap:12px}.gallery img{width:100%;aspect-ratio:2/3;object-fit:cover;border-radius:12px;border:1px solid var(--line)}footer{text-align:center;color:#748197;font-size:10px;padding:22px;border-top:1px solid var(--line)}footer span{color:var(--gold)}@media(max-width:760px){.shell{padding:18px 13px}.hero{padding:38px 4px 28px}.orb{width:90px;height:90px;font-size:48px}.stats{grid-template-columns:repeat(2,1fr)}.workspace{grid-template-columns:1fr}.gallery{grid-template-columns:repeat(2,1fr)}.panel{padding:17px}.live{font-size:0}.live i{width:9px;height:9px}}''',
+"public/app.js": r'''const $=id=>document.getElementById(id);
+async function api(url,options={}){const r=await fetch(url,options);const d=await r.json();if(!r.ok)throw new Error(d.error||"حدث خطأ");return d}
+function renderStatus(s){$("today").textContent=s.todayCount;$("dailyLimit").textContent=`من ${s.todayLimit} صور اليوم`;$("spent").textContent="$"+s.todaySpend.toFixed(2);$("dailyBudget").textContent="ميزانية اليوم $"+s.dailyBudget.toFixed(2);$("wallet").textContent="$"+s.walletSpend.toFixed(2);$("walletBudget").textContent="من $"+s.walletBudget.toFixed(2);$("profile").textContent=s.profileReady?"محفوظة":"غير محفوظة";$("model").textContent=s.model}
+async function refreshStatus(){renderStatus(await api("/api/status"))}
+$("face").addEventListener("change",e=>{$("fileName").textContent=e.target.files[0]?.name||"لم يتم اختيار صورة"});
+$("saveFace").onclick=async()=>{const f=$("face").files[0];if(!f)return alert("اختر صورة الوجه أولاً");const fd=new FormData();fd.append("face",f);$("saveFace").disabled=true;try{const d=await api("/api/profile",{method:"POST",body:fd});renderStatus(d.status);alert(d.message)}catch(e){alert(e.message)}finally{$("saveFace").disabled=false}};
+$("prompt").addEventListener("input",()=>{$("chars").textContent=$("prompt").value.length+" / 4000"});
+$("generate").onclick=async()=>{const prompt=$("prompt").value.trim();if(!prompt)return $("error").textContent="اكتب وصف المشهد أولاً."; $("error").textContent="";$("generate").disabled=true;$("progress").classList.add("show");$("empty").style.display="none";$("resultImage").classList.remove("visible");$("download").classList.remove("visible");try{const d=await api("/api/generate",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({prompt})});$("resultImage").src=d.image+"?t="+Date.now();$("resultImage").classList.add("visible");$("download").href=d.image;$("download").classList.add("visible");renderStatus(d.status);await loadGallery()}catch(e){$("error").textContent=e.message;$("empty").style.display="grid";await refreshStatus()}finally{$("generate").disabled=false;$("progress").classList.remove("show")}};
+async function loadGallery(){const items=await api("/api/gallery");const g=$("gallery");g.innerHTML="";if(!items.length){g.innerHTML='<p class="muted">لا توجد صور بعد.</p>';return}for(const x of items){const a=document.createElement("a");a.href=x.image;a.target="_blank";const im=document.createElement("img");im.src=x.image;im.alt=x.prompt;a.appendChild(im);g.appendChild(a)}}
+$("refresh").onclick=loadGallery;refreshStatus().catch(e=>$("error").textContent=e.message);loadGallery().catch(()=>{});'''
+}
+for name,content in files.items():
+    (p/name).write_text(content,encoding="utf-8")
+ (p/"README.md").write_text("""# FACE ID AI STUDIO
+
+A responsive Arabic RTL web app for generating images using a saved face-reference image and the OpenAI Images API.
+
+## Requirements
+- Node.js 20+
+- An OpenAI API key with access to GPT Image models. API usage is billed separately from ChatGPT subscriptions.
+- Some organizations may need API organization verification for GPT Image access.
+
+## Run locally
+1. Copy `.env.example` to `.env`.
+2. Add your API key to `OPENAI_API_KEY` in `.env`. Never put the key in frontend JavaScript.
+3. Install and start:
+   ```bash
+   npm install
+   npm start
+   ```
+4. Open `http://localhost:3000`.
+
+## Controls
+- `DAILY_IMAGE_LIMIT`: maximum images per UTC day.
+- `DAILY_BUDGET_USD`: local daily estimated spend cap.
+- `WALLET_BUDGET_USD`: local lifetime estimated spend cap.
+- `IMAGE_MODEL`: defaults to `gpt-image-2.5-sunburst`.
+
+## Important billing note
+The budget values in this starter are local guardrails, not live OpenAI account-balance data. The app estimates $0.20 per generated image as a conservative placeholder. Update `estimatedCost()` in `server.js` to match your chosen model, size, quality, and current published pricing. For strict spend enforcement, also configure limits in the OpenAI Platform billing dashboard and monitor actual usage there.
+
+## Storage and privacy
+Face references, generated images, and the SQLite database are stored under `storage/` on the server. They are not encrypted by this starter. Do not expose this server publicly until you add authentication, HTTPS, encrypted storage/backups, CSRF/rate-limit protections, and per-user authorization. The API key remains server-side.
+
+## Face identity
+The app supplies the saved reference image to the image-edit endpoint and explicitly asks the model to preserve identity. This improves consistency but cannot guarantee pixel-perfect identity in every generated image. Use a clear, well-lit, single-person reference photo.
+
+## Pose variation
+A small rotating pose set avoids repeating the immediately previous pose. Expand `poses` in `server.js` for a larger variation library.
+""",encoding="utf-8")
+ (p/"README.md").write_text((p/"README.md").read_text(encoding="utf-8"),encoding="utf-8")
+from pathlib import Path
+import zipfile, os
+p=Path("/mnt/data/face_id_ai_studio")
+(p/"public").mkdir(parents=True,exist_ok=True)
+content={}
+content["package.json"]='''{"name":"face-id-ai-studio","version":"1.0.0","private":true,"type":"module","scripts":{"start":"node server.js","dev":"node --watch server.js"},"dependencies":{"better-sqlite3":"^12.4.1","dotenv":"^16.4.7","express":"^5.1.0","multer":"^2.0.2","openai":"^6.15.0"}}'''
+content[".env.example"]="""OPENAI_API_KEY=put_your_secret_key_here
+PORT=3000
+DAILY_IMAGE_LIMIT=5
+DAILY_BUDGET_USD=3
+WALLET_BUDGET_USD=20
+IMAGE_MODEL=gpt-image-2.5-sunburst
+"""
+content[".gitignore"]="node_modules/\n.env\nstorage/\n*.db\n"
+content["server.js"]=r'''import express from "express";
+import multer from "multer";
+import OpenAI from "openai";
+import Database from "better-sqlite3";
+import dotenv from "dotenv";
+import fs from "node:fs";
+import path from "node:path";
+import crypto from "node:crypto";
+import { fileURLToPath } from "node:url";
+dotenv.config();
+const root=path.dirname(fileURLToPath(import.meta.url)), app=express(), PORT=+(process.env.PORT||3000);
+const store=path.join(root,"storage"), profile=path.join(store,"profile"), gallery=path.join(store,"gallery");
+for(const d of [store,profile,gallery])fs.mkdirSync(d,{recursive:true});
+const db=new Database(path.join(store,"studio.db"));
+db.exec(`CREATE TABLE IF NOT EXISTS generations(id TEXT PRIMARY KEY,created_at TEXT,prompt TEXT,file TEXT,model TEXT,cost REAL,pose TEXT);`);
+const upload=multer({storage:multer.diskStorage({destination:profile,filename:(q,f,cb)=>cb(null,"face-reference"+path.extname(f.originalname).toLowerCase())}),limits:{fileSize:15*1024*1024},fileFilter:(q,f,cb)=>cb(null,/image\/(png|jpeg|webp)/.test(f.mimetype))});
+app.use(express.json({limit:"2mb"}));app.use(express.static(path.join(root,"public")));
+const model=()=>process.env.IMAGE_MODEL||"gpt-image-2.5-sunburst";
+const day=()=>new Date().toISOString().slice(0,10);
+const rows=()=>db.prepare("SELECT * FROM generations WHERE substr(created_at,1,10)=?").all(day());
+const estimate=()=>0.20; // Placeholder estimate; align with current model/quality pricing.
+function status(){const today=rows(),all=db.prepare("SELECT COALESCE(SUM(cost),0) n FROM generations").get().n;const spent=today.reduce((a,x)=>a+x.cost,0);return{profileReady:fs.readdirSync(profile).some(x=>x.startsWith("face-reference.")),todayCount:today.length,todayLimit:+(process.env.DAILY_IMAGE_LIMIT||5),todaySpend:+spent.toFixed(3),dailyBudget:+(process.env.DAILY_BUDGET_USD||3),walletSpend:+all.toFixed(3),walletBudget:+(process.env.WALLET_BUDGET_USD||20),model:model()};}
+app.get("/api/status",(q,s)=>s.json(status()));
+app.post("/api/profile",upload.single("face"),(q,s)=>{if(!q.file)return s.status(400).json({error:"ارفع صورة PNG أو JPG أو WEBP حتى 15MB."});for(const f of fs.readdirSync(profile))if(f.startsWith("face-reference."))fs.unlinkSync(path.join(profile,f));fs.renameSync(q.file.path,path.join(profile,q.file.filename));s.json({ok:true,message:"تم حفظ صورة بصمة الوجه على الخادم.",status:status()});});
+const poses=["Standing three-quarter turn, one hand raised naturally, confident gaze.","Seated sideways, turning toward camera with composed hands.","Stepping forward with a controlled gesture toward camera and strong perspective.","Leaning slightly forward, demonstrating the scene with one hand.","Full-body movement interacting naturally with the environment.","Over-the-shoulder turn with a decisive, cinematic hand gesture."];
+app.post("/api/generate",async(q,s)=>{try{
+ if(!process.env.OPENAI_API_KEY)return s.status(503).json({error:"أضف OPENAI_API_KEY في ملف .env أولاً."});
+ const st=status();if(!st.profileReady)return s.status(400).json({error:"احفظ صورة بصمة الوجه أولاً."});
+ if(st.todayCount>=st.todayLimit)return s.status(429).json({error:"وصلت إلى الحصة اليومية."});
+ if(st.todaySpend+estimate()>st.dailyBudget||st.walletSpend+estimate()>st.walletBudget)return s.status(429).json({error:"تم بلوغ حد الميزانية المحدد."});
+ const prompt=String(q.body.prompt||"").trim();if(!prompt||prompt.length>4000)return s.status(400).json({error:"اكتب وصفاً من 1 إلى 4000 حرف."});
+ const prior=db.prepare("SELECT pose FROM generations ORDER BY created_at DESC LIMIT 1").get()?.pose;
+ const pose=poses.find(x=>x!==prior)||poses[0],full=`Create a professional photorealistic cinematic image showing: ${prompt}. Use the supplied face reference as the identity anchor. Preserve recognizable facial identity, proportions, skin tone, hairline, beard and glasses where present; do not turn the person into someone else. New pose: ${pose} Natural anatomy and hands, striking composition, premium lighting and realistic detail. No text, captions, logos or watermark.`;
+ const ref=fs.readdirSync(profile).find(x=>x.startsWith("face-reference."));
+ const client=new OpenAI({apiKey:process.env.OPENAI_API_KEY});
+ const result=await client.images.edit({model:model(),image:fs.createReadStream(path.join(profile,ref)),prompt:full,size:"1024x1536",quality:"high",n:1,output_format:"png"});
+ const b64=result.data?.[0]?.b64_json;if(!b64)throw Error("لم ترجع خدمة الصور ملفاً صالحاً.");
+ const id=crypto.randomUUID(),file=id+".png";fs.writeFileSync(path.join(gallery,file),Buffer.from(b64,"base64"));
+ db.prepare("INSERT INTO generations VALUES(?,?,?,?,?,?,?)").run(id,new Date().toISOString(),prompt,file,model(),estimate(),pose);
+ s.json({ok:true,id,image:"/gallery/"+file,status:status()});
+ }catch(e){console.error(e);s.status(500).json({error:e.message||"تعذر إنشاء الصورة."});}});
+app.get("/api/gallery",(q,s)=>s.json(db.prepare("SELECT id,created_at,prompt,file,model FROM generations ORDER BY created_at DESC LIMIT 100").all().map(x=>({...x,image:"/gallery/"+x.file}))));
+app.use("/gallery",express.static(gallery));app.listen(PORT,()=>console.log(`Open http://localhost:${PORT}`));
+'''
+content["public/index.html"]='''<!doctype html><html lang="ar" dir="rtl"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta name="theme-color" content="#080b14"><title>FACE ID AI STUDIO</title><link rel="stylesheet" href="/style.css"></head><body><main class="shell">
+<header><div class="brand"><b>✦</b><div><h1>FACE ID <em>AI STUDIO</em></h1><small>استوديو إنشاء الصور ببصمة الوجه</small></div></div><label class="live">● محرك إنشاء حقيقي</label></header>
+<section class="hero"><div><small>YOUR IDENTITY · YOUR IMAGINATION</small><h2>حوّل خيالك إلى<br><em>صورة استثنائية</em></h2><p>احفظ صورة وجهك، اكتب المشهد، ودع الذكاء الاصطناعي يصنع لقطة جديدة.</p></div><div class="orb">✧</div></section>
+<section class="stats"><article><small>صور اليوم</small><strong id="today">—</strong><small id="dailyLimit">—</small></article><article><small>إنفاق اليوم التقديري</small><strong id="spent">—</strong><small id="dailyBudget">—</small></article><article><small>الميزانية المستخدمة</small><strong id="wallet">—</strong><small id="walletBudget">—</small></article><article><small>بصمة الوجه</small><strong id="profile">—</strong><small id="model">—</small></article></section>
+<section class="workspace"><div class="panel"><h3>01 · بصمة الوجه</h3><p>صورة مرجعية تحفظ على الخادم</p><label class="upload" for="face">＋<b>اختر صورة الوجه</b><small>PNG / JPG / WEBP · حتى 15MB</small><input id="face" type="file" accept="image/png,image/jpeg,image/webp"></label><p id="fileName" class="muted">لم يتم اختيار صورة</p><button class="secondary" id="saveFace">حفظ بصمة الوجه</button><small class="muted">استخدم صورة واضحة لشخص واحد ووجه ظاهر.</small></div>
+<div class="panel"><h3>02 · صف المشهد</h3><p>اكتب فكرتك بلغتك الطبيعية</p><textarea id="prompt" maxlength="4000" placeholder="مثال: أنا الطبيب في جلسة علاج استرخائي باستخدام نقاط الطاقة داخل عيادة فاخرة..."></textarea><div class="row"><small>سيتم تغيير الحركة عن الصورة السابقة</small><small id="chars">0 / 4000</small></div><button class="primary" id="generate">✦ أنشئ الصورة الآن</button><div id="progress" class="progress">جارٍ الإنشاء عبر OpenAI…</div></div></section>
+<section class="panel result"><h3>03 · الصورة الناتجة</h3><div id="empty" class="empty">ستظهر صورتك هنا بعد اكتمال الإنشاء</div><img id="resultImage"><a id="download" class="secondary" download="face-id-creation.png">↓ تنزيل الصورة</a><p id="error" class="error"></p></section>
+<section class="gallerySection"><div class="row"><h3>معرض أعمالك</h3><button class="secondary" id="refresh">تحديث المعرض ↻</button></div><div id="gallery" class="gallery"></div></section><footer>FACE ID AI STUDIO · ملفاتك محفوظة في مجلد storage على الخادم</footer></main><script src="/app.js"></script></body></html>'''
+content["public/style.css"]='''@import url('https://fonts.googleapis.com/css2?family=Cairo:wght@400;600;700;800&display=swap');:root{--bg:#080b14;--panel:#121b2b;--line:#2a3850;--gold:#e8bd72;--muted:#9aa8bc}*{box-sizing:border-box}body{margin:0;background:radial-gradient(ellipse at 80% 0,#1b2944,transparent 40%),var(--bg);color:#f5f6fa;font-family:Cairo,Arial}.shell{max-width:1100px;margin:auto;padding:24px 18px}header,.brand,.row{display:flex;align-items:center;justify-content:space-between;gap:14px}.brand{justify-content:flex-start}.brand>b{background:linear-gradient(135deg,#f1ce8c,#93642e);color:#17120b;padding:12px;border-radius:13px;font-size:24px}.brand h1{font-size:18px;margin:0}.brand em,.hero em{color:var(--gold);font-style:normal}.brand small,.muted,small{color:var(--muted)}.live{font-size:12px;color:#8df0ad}.hero{padding:55px 5px;display:flex;align-items:center;justify-content:space-between}.hero h2{font-size:clamp(34px,6vw,58px);line-height:1.3;margin:12px 0}.hero>div>small{color:var(--gold);letter-spacing:2px}.orb{border:1px solid #8d7043;border-radius:50%;width:135px;height:135px;display:grid;place-items:center;color:var(--gold);font-size:75px;box-shadow:0 0 60px #d5a94b22}.stats{display:grid;grid-template-columns:repeat(4,1fr);gap:12px;margin-bottom:16px}.stats article,.panel{background:linear-gradient(145deg,#162235,#101725);border:1px solid var(--line);border-radius:17px;padding:18px}.stats strong{display:block;color:var(--gold);font-size:23px}.stats small{font-size:11px}.workspace{display:grid;grid-template-columns:.8fr 1.2fr;gap:15px}.panel h3{margin:0 0 5px}.panel p{color:var(--muted);font-size:12px}.upload{margin:18px 0 10px;min-height:145px;border:1px dashed #63718a;border-radius:13px;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:7px;color:var(--gold);font-size:28px;cursor:pointer}.upload b{font-size:14px;color:#fff}.upload small{font-size:11px}input[type=file]{display:none}button,.secondary{border:0;border-radius:10px;padding:12px 16px;font-family:inherit;font-weight:bold;cursor:pointer;text-decoration:none;text-align:center}.secondary{background:#29384f;color:white;width:100%;display:block;margin:12px 0}.primary{background:linear-gradient(100deg,#e8bd72,#b98742);color:#17120b;width:100%;margin-top:12px;font-size:15px}textarea{width:100%;height:175px;background:#0a1220;border:1px solid var(--line);border-radius:12px;padding:14px;color:white;font:14px/2 Cairo;resize:vertical}.row{font-size:11px;color:var(--muted);margin-top:8px}.progress{display:none;color:#76e4e9;margin-top:12px;font-size:12px}.progress.show{display:block}.result{margin-top:15px}.empty{padding:50px 10px;text-align:center;color:var(--muted);background:#0a1220;border-radius:12px}#resultImage{display:none;width:100%;max-height:850px;object-fit:contain;border-radius:12px}#resultImage.visible{display:block}#download{display:none}#download.visible{display:block}.error{color:#ff8989}.gallerySection{padding:32px 0}.gallery{display:grid;grid-template-columns:repeat(4,1fr);gap:12px;margin-top:15px}.gallery img{width:100%;aspect-ratio:2/3;object-fit:cover;border-radius:12px}footer{text-align:center;color:#7d8aa0;font-size:10px;padding:22px;border-top:1px solid var(--line)}@media(max-width:720px){.shell{padding:16px 12px}.hero{padding:35px 3px}.orb{width:80px;height:80px;font-size:44px}.stats{grid-template-columns:repeat(2,1fr)}.workspace{grid-template-columns:1fr}.gallery{grid-template-columns:repeat(2,1fr)}}'''
+content["public/app.js"]='''const $=id=>document.getElementById(id);async function api(url,opt={}){let r=await fetch(url,opt),d=await r.json();if(!r.ok)throw Error(d.error||"حدث خطأ");return d}function stats(s){$("today").textContent=s.todayCount;$("dailyLimit").textContent=`من ${s.todayLimit} صور اليوم`;$("spent").textContent="$"+s.todaySpend.toFixed(2);$("dailyBudget").textContent="ميزانية اليوم $"+s.dailyBudget;$("wallet").textContent="$"+s.walletSpend.toFixed(2);$("walletBudget").textContent="من $"+s.walletBudget;$("profile").textContent=s.profileReady?"محفوظة":"غير محفوظة";$("model").textContent=s.model}async function refresh(){stats(await api("/api/status"))}$("face").onchange=e=>$("fileName").textContent=e.target.files[0]?.name||"لم يتم اختيار صورة";$("saveFace").onclick=async()=>{let f=$("face").files[0];if(!f)return alert("اختر صورة الوجه أولاً");let fd=new FormData();fd.append("face",f);try{let d=await api("/api/profile",{method:"POST",body:fd});stats(d.status);alert(d.message)}catch(e){alert(e.message)}};$("prompt").oninput=()=>$("chars").textContent=$("prompt").value.length+" / 4000";$("generate").onclick=async()=>{let prompt=$("prompt").value.trim();if(!prompt)return $("error").textContent="اكتب وصف المشهد أولاً";$("error").textContent="";$("generate").disabled=true;$("progress").classList.add("show");$("empty").style.display="none";try{let d=await api("/api/generate",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({prompt})});$("resultImage").src=d.image+"?v="+Date.now();$("resultImage").classList.add("visible");$("download").href=d.image;$("download").classList.add("visible");stats(d.status);await gallery()}catch(e){$("error").textContent=e.message;$("empty").style.display="block";await refresh()}finally{$("generate").disabled=false;$("progress").classList.remove("show")}};async function gallery(){let items=await api("/api/gallery");$("gallery").innerHTML="";if(!items.length){$("gallery").textContent="لا توجد صور بعد.";return}for(let x of items){let a=document.createElement("a"),im=document.createElement("img");a.href=x.image;a.target="_blank";im.src=x.image;im.alt=x.prompt;a.append(im);$("gallery").append(a)}}$("refresh").onclick=gallery;refresh().catch(e=>$("error").textContent=e.message);gallery().catch(()=>{});'''
+content["README.md"]='''# FACE ID AI STUDIO
+Responsive Arabic RTL web app for real image generation/editing with a saved face reference.
+
+## Run
+1. Install Node.js 20 or newer.
+2. Copy `.env.example` to `.env` and set `OPENAI_API_KEY`.
+3. Run `npm install`, then `npm start`.
+4. Visit http://localhost:3000.
+
+The key stays on the server. Images and SQLite data are stored in `storage/`.
+`DAILY_IMAGE_LIMIT`, `DAILY_BUDGET_USD`, and `WALLET_BUDGET_USD` are local guardrails.
+The current `$0.20` estimate in `estimate()` is only a placeholder: update it to match current model, size and quality pricing. It is NOT live billing or a true account balance. Configure spending limits in the OpenAI Platform too.
+
+For public deployment, add user authentication, HTTPS, encryption at rest, rate limiting, CSRF protection, backups and per-user storage/authorization before exposing personal face images. Face similarity is improved by using the reference image but cannot be guaranteed perfectly.
+'''
+for name,txt in content.items():
+    (p/name).write_text(txt,encoding="utf-8")
+zip_path="/mnt/data/face_id_ai_studio.zip"
+with zipfile.ZipFile(zip_path,"w",zipfile.ZIP_DEFLATED) as z:
+    for f in p.rglob("*"):
+        if f.is_file(): z.write(f,f.relative_to(p.parent))
+print(zip_path, os.path.getsize(zip_path))
